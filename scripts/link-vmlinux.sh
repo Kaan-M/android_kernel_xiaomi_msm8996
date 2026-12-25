@@ -113,7 +113,7 @@ modpost_link()
 		info LTO vmlinux.o
 	fi
 
-	${LD} ${LDFLAGS} -r -o ${1} $(lto_lds) ${objects}
+	${LD} ${LDFLAGS} --threads=4 -r -o ${1} $(lto_lds) ${objects}
 }
 
 # If CONFIG_LTO_CLANG is selected, we postpone running recordmcount until
@@ -153,7 +153,7 @@ vmlinux_link()
 				${@:2}"
 		fi
 
-		${LD} ${LDFLAGS} ${LDFLAGS_vmlinux} -o ${1}		\
+		${LD} ${LDFLAGS} --threads=4 ${LDFLAGS_vmlinux} -o ${1}		\
 			-T ${lds} ${objects}
 	else
 		objects="-Wl,--whole-archive			\
