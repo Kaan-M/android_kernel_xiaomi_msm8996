@@ -4797,7 +4797,7 @@ BPF_CALL_5(bpf_tcp_check_syncookie, struct sock *, sk, void *, iph, u32, iph_len
 	if (sk->sk_protocol != IPPROTO_TCP || sk->sk_state != TCP_LISTEN)
 		return -EINVAL;
 
-	if (!sock_net(sk)->ipv4.sysctl_tcp_syncookies)
+	if (!sysctl_tcp_syncookies)
 		return -EINVAL;
 
 	if (!th->ack || th->rst || th->syn)
@@ -4853,58 +4853,8 @@ static const struct bpf_func_proto bpf_tcp_check_syncookie_proto = {
 BPF_CALL_5(bpf_tcp_gen_syncookie, struct sock *, sk, void *, iph, u32, iph_len,
 	   struct tcphdr *, th, u32, th_len)
 {
-#ifdef CONFIG_SYN_COOKIES
-	u32 cookie;
-	u16 mss;
-
-	if (unlikely(!sk || th_len < sizeof(*th) || th_len != th->doff * 4))
-		return -EINVAL;
-
-	if (sk->sk_protocol != IPPROTO_TCP || sk->sk_state != TCP_LISTEN)
-		return -EINVAL;
-
-	if (!sock_net(sk)->ipv4.sysctl_tcp_syncookies)
-		return -ENOENT;
-
-	if (!th->syn || th->ack || th->fin || th->rst)
-		return -EINVAL;
-
-	if (unlikely(iph_len < sizeof(struct iphdr)))
-		return -EINVAL;
-
-	/* Both struct iphdr and struct ipv6hdr have the version field at the
-	 * same offset so we can cast to the shorter header (struct iphdr).
-	 */
-	switch (((struct iphdr *)iph)->version) {
-	case 4:
-		if (sk->sk_family == AF_INET6 && sk->sk_ipv6only)
-			return -EINVAL;
-
-		mss = tcp_v4_get_syncookie(sk, iph, th, &cookie);
-		break;
-
-#if IS_BUILTIN(CONFIG_IPV6)
-	case 6:
-		if (unlikely(iph_len < sizeof(struct ipv6hdr)))
-			return -EINVAL;
-
-		if (sk->sk_family != AF_INET6)
-			return -EINVAL;
-
-		mss = tcp_v6_get_syncookie(sk, iph, th, &cookie);
-		break;
-#endif /* CONFIG_IPV6 */
-
-	default:
-		return -EPROTONOSUPPORT;
-	}
-	if (mss <= 0)
-		return -ENOENT;
-
-	return cookie | ((u64)mss << 32);
-#else
+	/* tcp_v4_get_syncookie / tcp_v6_get_syncookie are not available on 4.4 */
 	return -EOPNOTSUPP;
-#endif /* CONFIG_SYN_COOKIES */
 }
 
 static const struct bpf_func_proto bpf_tcp_gen_syncookie_proto = {
