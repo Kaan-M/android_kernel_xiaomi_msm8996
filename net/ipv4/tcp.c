@@ -3055,14 +3055,6 @@ void tcp_get_info(struct sock *sk, struct tcp_info *info)
 
 	info->tcpi_total_retrans = tp->total_retrans;
 
-	/* Expose reference count for socket */
-	if (sk->sk_socket) {
-		struct file *filep = sk->sk_socket->file;
-
-		if (filep)
-			info->tcpi_count = file_count(filep);
-	}
-
 	slow = lock_sock_fast(sk);
 
 	put_unaligned(tp->bytes_acked, &info->tcpi_bytes_acked);
