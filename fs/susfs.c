@@ -1479,6 +1479,14 @@ static void susfs_run_extra_works(struct work_struct *work) {
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 }
 
+int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed) {
+	return 0;
+}
+
+int susfs_add_sus_type(const char *secctx, u32 type_value) {
+	return 0;
+}
+
 /* susfs_init */
 void susfs_init(void) {\
 	SUSFS_LOGI("Initializing susfs_extra_works\n");

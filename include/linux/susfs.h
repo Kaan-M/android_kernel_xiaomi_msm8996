@@ -188,7 +188,11 @@ struct st_susfs_version {
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 void susfs_add_sus_path(void __user **user_info);
 void susfs_add_sus_path_loop(void __user **user_info);
+static inline void susfs_parse_sus_path_app_strings(void) {}
+static inline void susfs_set_sus_path_uid_filter(void __user **user_info) {}
 #endif
+static inline void susfs_parse_priority_app_strings(void) {}
+static inline void susfs_set_priority_uid_filter(void __user **user_info) {}
 
 /* sus_mount */
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
