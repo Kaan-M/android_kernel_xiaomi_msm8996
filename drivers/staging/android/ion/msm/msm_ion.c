@@ -880,7 +880,8 @@ long msm_ion_custom_ioctl(struct ion_client *client,
  */
 int msm_ion_heap_pages_zero(struct page **pages, int num_pages)
 {
-	int i, j, npages_to_vmap;
+	int i, j;
+	unsigned long npages_to_vmap;
 	void *ptr = NULL;
 
 	/*
@@ -893,7 +894,8 @@ int msm_ion_heap_pages_zero(struct page **pages, int num_pages)
 	npages_to_vmap = ((VMALLOC_END - VMALLOC_START)/8)
 			>> PAGE_SHIFT;
 	for (i = 0; i < num_pages; i += npages_to_vmap) {
-		npages_to_vmap = min(npages_to_vmap, num_pages - i);
+		npages_to_vmap = min_t(unsigned long, npages_to_vmap,
+				       num_pages - i);
 		for (j = 0; j < MAX_VMAP_RETRIES && npages_to_vmap;
 			++j) {
 			ptr = vmap(&pages[i], npages_to_vmap,
