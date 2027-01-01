@@ -43,53 +43,132 @@
 #include <linux/backing-dev.h>
 #include <linux/pagevec.h>
 #include <linux/cleancache.h>
+#include <linux/mempool.h>
+#include <linux/workqueue.h>
 
 #include "ext4.h"
 #include "ext4_ice.h"
 
-/*
- * Call ext4_decrypt on every single page, reusing the encryption
- * context.
- */
-static void completion_pages(struct work_struct *work)
+#define NUM_PREALLOC_POST_READ_CTXS	128
+
+static struct kmem_cache *bio_post_read_ctx_cache;
+static mempool_t *bio_post_read_ctx_pool;
+
+/* postprocessing steps for read bios */
+enum bio_post_read_step {
+	STEP_INITIAL = 0,
+	STEP_DECRYPT,
+	STEP_VERITY,
+};
+
+struct bio_post_read_ctx {
+	struct bio *bio;
+	struct work_struct work;
+	struct ext4_crypto_ctx *crypto_ctx;
+	unsigned int cur_step;
+	unsigned int enabled_steps;
+};
+
+static inline bool ext4_need_verity(const struct inode *inode, pgoff_t index)
 {
-#ifdef CONFIG_EXT4_FS_ENCRYPTION
-	struct ext4_crypto_ctx *ctx =
-		container_of(work, struct ext4_crypto_ctx, r.work);
-	struct bio	*bio	= ctx->r.bio;
-	struct bio_vec	*bv;
-	int		i;
+	return fsverity_active(inode) &&
+	       index < DIV_ROUND_UP(inode->i_size, PAGE_SIZE);
+}
+
+static inline loff_t ext4_readpage_limit(struct inode *inode)
+{
+	if (IS_ENABLED(CONFIG_FS_VERITY) &&
+	    (IS_VERITY(inode) || ext4_verity_in_progress(inode)))
+		return inode->i_sb->s_maxbytes;
+
+	return i_size_read(inode);
+}
+
+static void __read_end_io(struct bio *bio)
+{
+	struct page *page;
+	struct bio_vec *bv;
+	int i;
 
 	bio_for_each_segment_all(bv, bio, i) {
-		struct page *page = bv->bv_page;
+		page = bv->bv_page;
 
-		if (ext4_is_ice_enabled()) {
+		if (!bio->bi_error && !PageError(page)) {
 			SetPageUptodate(page);
 		} else {
+			ClearPageUptodate(page);
+			SetPageError(page);
+		}
+		unlock_page(page);
+	}
+	if (bio->bi_private) {
+		struct bio_post_read_ctx *ctx = bio->bi_private;
+#ifdef CONFIG_EXT4_FS_ENCRYPTION
+		if (ctx->crypto_ctx)
+			ext4_release_crypto_ctx(ctx->crypto_ctx);
+#endif
+		mempool_free(ctx, bio_post_read_ctx_pool);
+	}
+	bio_put(bio);
+}
+
+static void bio_post_read_processing(struct bio_post_read_ctx *ctx);
+
+static void decrypt_work(struct work_struct *work)
+{
+	struct bio_post_read_ctx *ctx =
+		container_of(work, struct bio_post_read_ctx, work);
+#ifdef CONFIG_EXT4_FS_ENCRYPTION
+	struct bio *bio = ctx->bio;
+	struct bio_vec *bv;
+	int i;
+
+	if (!ext4_is_ice_enabled()) {
+		bio_for_each_segment_all(bv, bio, i) {
+			struct page *page = bv->bv_page;
 			int ret = ext4_decrypt(page);
 
 			if (ret) {
 				WARN_ON_ONCE(1);
 				SetPageError(page);
-			} else
-				SetPageUptodate(page);
+			}
 		}
-		unlock_page(page);
 	}
-	ext4_release_crypto_ctx(ctx);
-	bio_put(bio);
-#else
-	BUG();
 #endif
+	bio_post_read_processing(ctx);
 }
 
-static inline bool ext4_bio_encrypted(struct bio *bio)
+static void verity_work(struct work_struct *work)
 {
-#ifdef CONFIG_EXT4_FS_ENCRYPTION
-	return unlikely(bio->bi_private != NULL);
-#else
-	return false;
-#endif
+	struct bio_post_read_ctx *ctx =
+		container_of(work, struct bio_post_read_ctx, work);
+
+	fsverity_verify_bio(ctx->bio);
+	bio_post_read_processing(ctx);
+}
+
+static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
+{
+	switch (++ctx->cur_step) {
+	case STEP_DECRYPT:
+		if (ctx->enabled_steps & (1 << STEP_DECRYPT)) {
+			INIT_WORK(&ctx->work, decrypt_work);
+			queue_work(ext4_read_workqueue, &ctx->work);
+			return;
+		}
+		ctx->cur_step++;
+		/* fall-through */
+	case STEP_VERITY:
+		if (ctx->enabled_steps & (1 << STEP_VERITY)) {
+			INIT_WORK(&ctx->work, verity_work);
+			fsverity_enqueue_verify_work(&ctx->work);
+			return;
+		}
+		ctx->cur_step++;
+		/* fall-through */
+	default:
+		__read_end_io(ctx->bio);
+	}
 }
 
 /*
@@ -106,34 +185,36 @@ static inline bool ext4_bio_encrypted(struct bio *bio)
  */
 static void mpage_end_io(struct bio *bio)
 {
-	struct bio_vec *bv;
-	int i;
-
-	if (ext4_bio_encrypted(bio)) {
-		struct ext4_crypto_ctx *ctx = bio->bi_private;
-
-		if (bio->bi_error) {
-			ext4_release_crypto_ctx(ctx);
-		} else {
-			INIT_WORK(&ctx->r.work, completion_pages);
-			ctx->r.bio = bio;
-			queue_work(ext4_read_workqueue, &ctx->r.work);
-			return;
-		}
+	if (bio->bi_private && !bio->bi_error) {
+		bio_post_read_processing(bio->bi_private);
+		return;
 	}
-	bio_for_each_segment_all(bv, bio, i) {
-		struct page *page = bv->bv_page;
+	__read_end_io(bio);
+}
 
-		if (!bio->bi_error) {
-			SetPageUptodate(page);
-		} else {
-			ClearPageUptodate(page);
-			SetPageError(page);
-		}
-		unlock_page(page);
-	}
+int __init ext4_init_post_read_processing(void)
+{
+	bio_post_read_ctx_cache =
+		KMEM_CACHE(bio_post_read_ctx, SLAB_RECLAIM_ACCOUNT);
+	if (!bio_post_read_ctx_cache)
+		goto fail;
+	bio_post_read_ctx_pool =
+		mempool_create_slab_pool(NUM_PREALLOC_POST_READ_CTXS,
+					 bio_post_read_ctx_cache);
+	if (!bio_post_read_ctx_pool)
+		goto fail_free_cache;
+	return 0;
 
-	bio_put(bio);
+fail_free_cache:
+	kmem_cache_destroy(bio_post_read_ctx_cache);
+fail:
+	return -ENOMEM;
+}
+
+void ext4_exit_post_read_processing(void)
+{
+	mempool_destroy(bio_post_read_ctx_pool);
+	kmem_cache_destroy(bio_post_read_ctx_cache);
 }
 
 int ext4_mpage_readpages(struct address_space *mapping,
@@ -141,6 +222,7 @@ int ext4_mpage_readpages(struct address_space *mapping,
 			 unsigned nr_pages)
 {
 	struct bio *bio = NULL;
+	bool bio_verity = false;
 	unsigned page_idx;
 	sector_t last_block_in_bio = 0;
 
@@ -166,6 +248,7 @@ int ext4_mpage_readpages(struct address_space *mapping,
 	for (page_idx = 0; nr_pages; page_idx++, nr_pages--) {
 		int fully_mapped = 1;
 		unsigned first_hole = blocks_per_page;
+		bool verity;
 
 		prefetchw(&page->flags);
 		if (pages) {
@@ -176,12 +259,22 @@ int ext4_mpage_readpages(struct address_space *mapping,
 				goto next_page;
 		}
 
-		if (page_has_buffers(page))
-			goto confused;
+		verity = ext4_need_verity(inode, page->index);
+
+		if (page_has_buffers(page)) {
+			if (!verity)
+				goto confused;
+			if (PageUptodate(page)) {
+				unlock_page(page);
+				goto next_page;
+			}
+			if (!try_to_release_page(page, GFP_NOFS))
+				goto set_error_page;
+		}
 
 		block_in_file = (sector_t)page->index << (PAGE_CACHE_SHIFT - blkbits);
 		last_block = block_in_file + nr_pages * blocks_per_page;
-		last_block_in_file = (i_size_read(inode) + blocksize - 1) >> blkbits;
+		last_block_in_file = (ext4_readpage_limit(inode) + blocksize - 1) >> blkbits;
 		if (last_block > last_block_in_file)
 			last_block = last_block_in_file;
 		page_block = 0;
@@ -258,14 +351,17 @@ int ext4_mpage_readpages(struct address_space *mapping,
 			zero_user_segment(page, first_hole << blkbits,
 					  PAGE_CACHE_SIZE);
 			if (first_hole == 0) {
-				SetPageUptodate(page);
+				if (!verity || fsverity_verify_page(page))
+					SetPageUptodate(page);
+				else
+					SetPageError(page);
 				unlock_page(page);
 				goto next_page;
 			}
 		} else if (fully_mapped) {
 			SetPageMappedToDisk(page);
 		}
-		if (fully_mapped && blocks_per_page == 1 &&
+		if (fully_mapped && blocks_per_page == 1 && !verity &&
 		    !PageUptodate(page) && cleancache_get_page(page) == 0) {
 			SetPageUptodate(page);
 			goto confused;
@@ -275,31 +371,55 @@ int ext4_mpage_readpages(struct address_space *mapping,
 		 * This page will go to BIO.  Do we need to send this
 		 * BIO off first?
 		 */
-		if (bio && (last_block_in_bio != blocks[0] - 1)) {
+		if (bio && (last_block_in_bio != blocks[0] - 1 ||
+			    bio_verity != verity)) {
 		submit_and_realloc:
 			submit_bio(READ, bio);
 			bio = NULL;
 		}
 		if (bio == NULL) {
-			struct ext4_crypto_ctx *ctx = NULL;
+			struct ext4_crypto_ctx *crypto_ctx = NULL;
+			struct bio_post_read_ctx *ctx = NULL;
+			unsigned int post_read_steps = 0;
 
 			if (ext4_encrypted_inode(inode) &&
 			    S_ISREG(inode->i_mode)) {
-				ctx = ext4_get_crypto_ctx(inode, GFP_NOFS);
-				if (IS_ERR(ctx))
+				crypto_ctx = ext4_get_crypto_ctx(inode, GFP_NOFS);
+				if (IS_ERR(crypto_ctx))
 					goto set_error_page;
+				if (!ext4_is_ice_enabled())
+					post_read_steps |= 1 << STEP_DECRYPT;
 			}
+			if (verity)
+				post_read_steps |= 1 << STEP_VERITY;
+
 			bio = bio_alloc(GFP_KERNEL,
 				min_t(int, nr_pages, BIO_MAX_PAGES));
 			if (!bio) {
-				if (ctx)
-					ext4_release_crypto_ctx(ctx);
+				if (crypto_ctx)
+					ext4_release_crypto_ctx(crypto_ctx);
 				goto set_error_page;
+			}
+			if (post_read_steps || crypto_ctx) {
+				ctx = mempool_alloc(bio_post_read_ctx_pool,
+						    GFP_NOFS);
+				if (!ctx) {
+					if (crypto_ctx)
+						ext4_release_crypto_ctx(crypto_ctx);
+					bio_put(bio);
+					bio = NULL;
+					goto set_error_page;
+				}
+				ctx->bio = bio;
+				ctx->crypto_ctx = crypto_ctx;
+				ctx->cur_step = STEP_INITIAL;
+				ctx->enabled_steps = post_read_steps;
 			}
 			bio->bi_bdev = bdev;
 			bio->bi_iter.bi_sector = blocks[0] << (blkbits - 9);
 			bio->bi_end_io = mpage_end_io;
 			bio->bi_private = ctx;
+			bio_verity = verity;
 		}
 
 		length = first_hole << blkbits;
